@@ -1,0 +1,1118 @@
+-- EXØTIC   /   DUELS                                         v1.0
+-- Roblox Studio | LocalScript en StarterPlayer > StarterPlayerScripts.
+-- Pulsa Jugar. Arrastra la cabecera. Toca la raya para minimizar y la Ø para abrir.
+-- El atajo inicial es M. Los ajustes se conservan al reaparecer en esta sesión.
+-- Diseñado para tu propia experiencia. No necesita módulos ni código externo.
+--
+-- Movimiento: el modo Auto reconoce una Tool equipada o el atributo booleano
+-- ExoticCarrying del personaje. El juego conserva el control al desactivar
+-- Velocidad propia. Si tu servidor controla la velocidad, prevalecen sus reglas.
+-- La mira es una referencia visual. El reloj y los efectos funcionan en tu cliente.
+-- El sonido corto se puede cambiar por otro efecto al que tu experiencia tenga acceso.
+
+local Players = game:GetService("Players")
+local Input = game:GetService("UserInputService")
+local Run = game:GetService("RunService")
+local Tween = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local player = Players.LocalPlayer
+if not player or not Run:IsClient() then return end
+local pg = player:WaitForChild("PlayerGui")
+local NAME = "EXOTIC_Duels"
+local CLICK = "rbxassetid://113397864512278" -- UI Click 1, @0FFZ3TI
+local lastGui = pg:FindFirstChild(NAME)
+if lastGui then
+    if lastGui:GetAttribute("ExoticPanel") ~= 1 then return end
+    local stop = lastGui:FindFirstChild("Dispose")
+    if stop and stop:IsA("BindableEvent") then stop:Fire() end
+    if lastGui.Parent then lastGui:Destroy() end
+end
+
+local rgb, pos, vec = Color3.fromRGB, UDim2.fromOffset, Vector2.new
+local floor, clamp, min, max = math.floor, math.clamp, math.min, math.max
+local function round(x) return floor(x + .5) end
+local function make(class, parent, props)
+    local obj = Instance.new(class)
+    for k,v in pairs(props or {}) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+local gui = make("ScreenGui", pg, {
+    Name=NAME, ResetOnSpawn=false, DisplayOrder=88, AutoLocalize=false,
+    ScreenInsets=Enum.ScreenInsets.CoreUISafeInsets, ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+})
+gui:SetAttribute("ExoticPanel", 1)
+local dispose = make("BindableEvent",gui,{Name="Dispose"})
+local root = make("Frame",gui,{Name="Area",Size=UDim2.fromScale(1,1),BackgroundTransparency=1})
+local stopped, folded = false, false
+local conns, characterConns = {}, {}
+local function listen(signal, fn, group)
+    table.insert(group or conns,signal:Connect(fn))
+end
+local function disconnect(t)
+    for _,c in ipairs(t) do c:Disconnect() end
+    table.clear(t)
+end
+
+-- Preferencias locales. Nunca se escriben claves ni ficheros en el dispositivo.
+local defaults = {
+    skin=1, sound=true, volume=35, motion=true, locked=false,
+    scale=100, bubble=100, hotkey=1, stats=false,
+    speedOn=false, normal=16, carry=12, mode=1, jump=1,
+    light=false, vivid=false, sky=1, fov=0,
+    reticle=false, shape=1, radius=10, ink=1, duration=60,
+    px=.5, py=.5, bx=.025, by=.38, hx=.5, hy=.015
+}
+local limits = {
+    skin={1,5}, volume={0,100}, scale={85,120}, bubble={85,140}, hotkey={1,4},
+    normal={6,32}, carry={6,32}, mode={1,3}, jump={1,3},
+    sky={1,4}, fov={0,110}, shape={1,3}, radius={5,20}, ink={1,3}, duration={15,300}
+}
+local cfg = {}
+local function save(k)
+    pg:SetAttribute("EXD1_"..k,cfg[k])
+end
+for key,default in pairs(defaults) do
+    local value = pg:GetAttribute("EXD1_"..key)
+    if type(value) ~= type(default) then value=default end
+    if type(value) == "number" then
+        local range = limits[key]
+        if value ~= value then value=default end
+        if range then value=clamp(round(value),range[1],range[2]) else value=clamp(value,0,1) end
+        if key=="fov" and value<45 then value=0 end
+    end
+    cfg[key]=value
+end
+local hotkeys = {"M","H","K","RightShift"}
+local function animate(o,dt,props)
+    if not cfg.motion or dt <= 0 then
+        for key,v in pairs(props) do o[key]=v end
+    else
+        local t=Tween:Create(o,TweenInfo.new(dt,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),props)
+        t:Play()
+        return t
+    end
+end
+
+-- Dos muestras breves. La segunda es local y cubre la carga del clic principal.
+local function sample(name,id)
+    return make("Sound",gui,{Name=name,SoundId=id,Volume=0,Looped=false})
+end
+local click = sample("Clic",CLICK)
+local fallback = sample("ClicLocal","rbxasset://sounds/volume_slider.ogg")
+local soundTypes = {
+    on={1.28,.72},off={.88,.67},nav={1.08,.72},slide={1.55,.34},
+    focus={1.7,.19},move={.94,.37},done={1.4,.93},open={1.18,.75}
+}
+local lastTick=-1
+local function chirp(kind)
+    if stopped or not cfg.sound or cfg.volume==0 then return end
+    local now=os.clock()
+    if (kind=="focus" or kind=="slide" or kind=="move") and now-lastTick<.095 then return end
+    local a=soundTypes[kind] or soundTypes.nav
+    local s=click.IsLoaded and click or fallback
+    if not s.IsLoaded then return end
+    lastTick=now
+    s:Stop()
+    s.PlaybackSpeed=a[1]*(s==fallback and 1.22 or 1)
+    s.Volume=cfg.volume*.01*a[2]
+    s.TimePosition=0
+    s:Play()
+end
+
+-- Los cambios de escena y movimiento son reversibles.
+local originalShadows, mutedEffects = nil, {}
+local tone = make("ColorCorrectionEffect",Lighting,{Name="EXOTIC_Color",Enabled=false})
+local function reduce(obj)
+    if obj:IsA("BloomEffect") or obj:IsA("SunRaysEffect") or
+       obj:IsA("DepthOfFieldEffect") or obj:IsA("BlurEffect") then
+        if obj.Enabled and mutedEffects[obj]==nil then
+            mutedEffects[obj]=true
+            obj.Enabled=false
+        end
+    end
+end
+local function graphics(on)
+    if on and originalShadows==nil then
+        originalShadows=Lighting.GlobalShadows
+        Lighting.GlobalShadows=false
+        for _,fx in ipairs(Lighting:GetChildren()) do reduce(fx) end
+    elseif not on and originalShadows~=nil then
+        if not Lighting.GlobalShadows then Lighting.GlobalShadows=originalShadows end
+        originalShadows=nil
+        for fx,enabled in pairs(mutedEffects) do
+            if fx.Parent and not fx.Enabled then fx.Enabled=enabled end
+        end
+        table.clear(mutedEffects)
+    end
+end
+listen(Lighting.ChildAdded,function(fx)
+    if cfg.light and not stopped then reduce(fx) end
+end)
+local skyColors={rgb(255,255,255),rgb(255,222,202),rgb(207,227,255),rgb(235,211,255)}
+local skyTimes={0,17.6,8,20.3}
+local savedTime, setTime
+local function ambience()
+    if cfg.sky>1 then
+        if savedTime==nil then savedTime=Lighting.ClockTime end
+        setTime=skyTimes[cfg.sky]
+        Lighting.ClockTime=setTime
+    elseif savedTime~=nil then
+        if math.abs(Lighting.ClockTime-setTime)<.01 then Lighting.ClockTime=savedTime end
+        savedTime=nil
+    end
+    tone.Enabled=cfg.vivid or cfg.sky>1
+    animate(tone,.24,{TintColor=skyColors[cfg.sky],Saturation=cfg.vivid and .32 or 0,
+        Contrast=cfg.vivid and .1 or 0,Brightness=cfg.sky==4 and .055 or 0})
+end
+local cam,originalFov,fovTween
+local function releaseCamera()
+    if fovTween then fovTween:Cancel() fovTween=nil end
+    if cam and cam.Parent and originalFov then cam.FieldOfView=originalFov end
+    cam,originalFov=nil,nil
+end
+local function camera()
+    if workspace.CurrentCamera~=cam or cfg.fov==0 then releaseCamera() end
+    if not workspace.CurrentCamera or cfg.fov==0 then return end
+    if not cam then cam=workspace.CurrentCamera originalFov=cam.FieldOfView end
+    if fovTween then fovTween:Cancel() end
+    fovTween=animate(cam,.14,{FieldOfView=cfg.fov})
+end
+listen(workspace:GetPropertyChangedSignal("CurrentCamera"),camera)
+
+local char,hum,oldSpeed,writtenSpeed
+local air,previousJump=0,-1
+local function carrying()
+    return cfg.mode==2 or (cfg.mode==3 and char and
+        (char:GetAttribute("ExoticCarrying")==true or char:FindFirstChildOfClass("Tool")~=nil))
+end
+local function releaseSpeed()
+    if hum and hum.Parent and oldSpeed~=nil and hum.WalkSpeed==writtenSpeed then hum.WalkSpeed=oldSpeed end
+    oldSpeed,writtenSpeed=nil,nil
+end
+local function movement()
+    if not hum or not hum.Parent then return end
+    if not cfg.speedOn then releaseSpeed() return end
+    if oldSpeed==nil then oldSpeed=hum.WalkSpeed end
+    writtenSpeed=carrying() and cfg.carry or cfg.normal
+    hum.WalkSpeed=writtenSpeed
+end
+local function attach(c)
+    releaseSpeed()
+    disconnect(characterConns)
+    char,hum,air,previousJump=c,nil,0,-1
+    if not c then return end
+    local function bindHumanoid(h)
+        if hum==h then return end
+        releaseSpeed()
+        hum=h
+        listen(h.StateChanged,function(_,state)
+            if hum~=h then return end
+            if state==Enum.HumanoidStateType.Landed or state==Enum.HumanoidStateType.Running then air=0 end
+            if state==Enum.HumanoidStateType.Jumping then previousJump=os.clock() end
+        end,characterConns)
+        movement()
+    end
+    listen(c.ChildAdded,function(obj)
+        if obj:IsA("Humanoid") then bindHumanoid(obj)
+        elseif obj:IsA("Tool") and cfg.mode==3 then movement() end
+    end,characterConns)
+    listen(c.ChildRemoved,function(obj)
+        if obj==hum then releaseSpeed() hum=nil
+        elseif obj:IsA("Tool") and cfg.mode==3 then movement() end
+    end,characterConns)
+    listen(c:GetAttributeChangedSignal("ExoticCarrying"),function()
+        if cfg.mode==3 then movement() end
+    end,characterConns)
+    local current=c:FindFirstChildOfClass("Humanoid")
+    if current then bindHumanoid(current) end
+end
+listen(player.CharacterAdded,attach)
+listen(player.CharacterRemoving,function(c) if c==char then attach(nil) end end)
+listen(Input.JumpRequest,function()
+    if not hum or cfg.jump==1 or hum.Health<=0 or Input:GetFocusedTextBox() then return end
+    if hum:GetState()~=Enum.HumanoidStateType.Freefall or os.clock()-previousJump<.23 then return end
+    if cfg.jump==2 and air>=1 then return end
+    air=air+1
+    previousJump=os.clock()
+    hum:ChangeState(Enum.HumanoidStateType.Jumping)
+end)
+attach(player.Character)
+graphics(cfg.light)
+ambience()
+camera()
+
+-- Reloj de práctica. Se basa en el tiempo transcurrido, aunque cambien los FPS.
+local running,remaining,finish,notice = false,cfg.duration,0,0
+local function seconds()
+    if running then return max(0,finish-os.clock()) end
+    return remaining
+end
+local function clockText(n)
+    local s=math.ceil(n)
+    return string.format("%02d:%02d",floor(s/60),s%60)
+end
+local function resetClock()
+    running,remaining,notice=false,cfg.duration,0
+end
+local function clockAction()
+    if running then
+        remaining=seconds()
+        running=false
+    else
+        if remaining<=0 then remaining=cfg.duration end
+        notice=0
+        finish=os.clock()+remaining
+        running=true
+    end
+end
+
+-- Identidad visual. Colores claros para la lectura, intensos para los controles.
+local white,sub,quiet = rgb(245,245,255),rgb(184,185,208),rgb(144,146,174)
+local base,card,edge,track = rgb(16,16,26),rgb(28,28,44),rgb(51,51,72),rgb(66,66,88)
+local dark, mint = rgb(11,11,20),rgb(93,243,188)
+local skins={
+    {"EXØTIC",rgb(191,163,255),rgb(144,88,255),rgb(89,45,177)},
+    {"Glaciar",rgb(136,226,255),rgb(28,160,235),rgb(14,86,163)},
+    {"Sakura", rgb(255,163,210),rgb(234,79,158),rgb(161,33,119)},
+    {"Menta",  rgb(119,244,198),rgb(30,181,137),rgb(11,116,102)},
+    {"Solar",  rgb(255,203,136),rgb(244,134,57),rgb(188,63,29)}
+}
+local accent,active,deep,tint
+local function palette()
+    local s=skins[cfg.skin]
+    accent,active,deep=s[2],s[3],s[4]
+    tint=base:Lerp(active,.22)
+end
+palette()
+local normalFont, bold, heavy=Enum.Font.BuilderSansMedium,Enum.Font.BuilderSansBold,Enum.Font.BuilderSansExtraBold
+local center,right=Enum.TextXAlignment.Center,Enum.TextXAlignment.Right
+local function corner(o,r)
+    if r and r>0 then make("UICorner",o,{CornerRadius=UDim.new(0,r)}) end
+    return o
+end
+local function rim(o,c,t,alpha)
+    return make("UIStroke",o,{ApplyStrokeMode=Enum.ApplyStrokeMode.Border,
+        Thickness=t or 1,Transparency=alpha or 0,Color=c})
+end
+local function box(p,n,x,y,w,h,c,r)
+    return corner(make("Frame",p,{Name=n,Position=pos(x,y),Size=pos(w,h),
+        BackgroundTransparency=c and 0 or 1,BackgroundColor3=c or white,BorderSizePixel=0}),r)
+end
+local function label(p,n,x,y,w,h,str,size,col,font,align)
+    return make("TextLabel",p,{Name=n,Position=pos(x,y),Size=pos(w,h),BackgroundTransparency=1,
+        Font=font or normalFont,Text=str,TextColor3=col or white,TextSize=size,
+        TextXAlignment=align or Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
+        TextWrapped=false,AutoLocalize=false,BorderSizePixel=0})
+end
+local function button(p,n,x,y,w,h,c,r)
+    return corner(make("TextButton",p,{Name=n,Position=pos(x,y),Size=pos(w,h),Text="",
+        BackgroundColor3=c or white,BackgroundTransparency=c and 0 or 1,BorderSizePixel=0,
+        AutoButtonColor=false,AutoLocalize=false,Selectable=true}),r)
+end
+local function gradient(o,a,b,angle)
+    return make("UIGradient",o,{Color=ColorSequence.new(a,b),Rotation=angle or 0})
+end
+local function line(p,x,y,u,v,t,c)
+    local dx,dy=u-x,v-y
+    local f=box(p,"Linea",0,0,math.sqrt(dx*dx+dy*dy),t,c,t/2)
+    f.AnchorPoint=vec(.5,.5)
+    f.Position=pos((x+u)/2,(y+v)/2)
+    f.Rotation=math.deg(math.atan2(dy,dx))
+    return f
+end
+local function dot(p,x,y,d,c)
+    return box(p,"Punto",x-d/2,y-d/2,d,d,c,d)
+end
+local function ring(p,x,y,d,t,c)
+    local f=box(p,"Aro",x-d/2,y-d/2,d,d,nil,d)
+    return rim(f,c,t)
+end
+local function mark(p,x,y,d,c)
+    local o=box(p,"Insignia",x,y,d,d)
+    ring(o,d*.5,d*.5,round(d*.67),max(2,d*.109),c)
+    line(o,d*.16,d*.97,d*.84,d*.03,max(2,d*.105),c)
+    return o
+end
+-- Iconos vectoriales nativos. No hay texturas que esperar a que carguen.
+local function icon(p,k,x,y,c)
+    local f=box(p,k,x,y,22,22)
+    local function l(a,b,u,v,t) return line(f,a,b,u,v,t or 2,c) end
+    local function r(a,b,d,t) return ring(f,a,b,d,t or 2,c) end
+    if k=="home" then
+        l(2,10,11,2) l(10,2,20,10) l(4,8,4,19) l(18,8,18,19)
+        l(3,19,19,19) l(11,19,11,13,3)
+    elseif k=="run" then
+        l(3,5,9,11,2.6) l(9,11,3,17,2.6) l(11,5,17,11,2.6) l(17,11,11,17,2.6)
+    elseif k=="aim" then
+        r(11,11,14,1.8) l(11,0,11,7) l(11,15,11,22) l(0,11,7,11) l(15,11,22,11)
+        dot(f,11,11,3,c)
+    elseif k=="sun" then
+        r(11,11,8)
+        for i=0,7 do
+            local a=i*math.pi/4
+            local dx,dy=math.cos(a),math.sin(a)
+            l(11+7*dx,11+7*dy,11+10*dx,11+10*dy)
+        end
+    elseif k=="tune" then
+        l(2,6,6,6) r(8,6,5) l(11,6,20,6) l(2,16,11,16) r(14,16,5) l(17,16,20,16)
+    elseif k=="bolt" then
+        l(13,1,4,12,2.3) l(4,12,11,12,2.3) l(11,11,9,21,2.3)
+        l(9,21,18,10,2.3) l(18,10,11,10,2.3) l(11,11,13,1,2.3)
+    elseif k=="bars" then
+        for i,a in ipairs({7,14,10,18}) do box(f,"Barra",i*5-4,20-a,3,a,c,2) end
+    elseif k=="sound" then
+        for i,a in ipairs({6,14,20,11,6}) do l(i*4-1,11-a/2,i*4-1,11+a/2,2.5) end
+    elseif k=="mute" then
+        l(2,8,2,14) l(6,5,6,17) l(10,2,10,20) l(14,8,20,14) l(14,14,20,8)
+    elseif k=="clock" then
+        r(11,12,15) l(8,1,14,1) l(11,12,11,7) l(11,11,15,14)
+    elseif k=="lock" then
+        r(11,8,10) local b=box(f,"Cierre",3,9,16,11,c,3) dot(b,8,5,3,dark)
+    elseif k=="minus" then l(4,11,18,11,2.5)
+    elseif k=="plus" then l(4,11,18,11,2.5) l(11,4,11,18,2.5)
+    elseif k=="back" then l(14,5,8,11) l(8,11,14,17)
+    elseif k=="next" then l(8,5,14,11) l(14,11,8,17)
+    end
+    return f
+end
+
+local function hover(btn,orig,lit)
+    btn.MouseEnter:Connect(function()
+        if Input:GetLastInputType()~=Enum.UserInputType.MouseMovement then return end
+        if orig then animate(btn,.12,{BackgroundColor3=lit or orig:Lerp(accent,.11)}) end
+        chirp("focus")
+    end)
+    btn.MouseLeave:Connect(function()
+        if orig then animate(btn,.15,{BackgroundColor3=orig}) end
+    end)
+end
+
+-- Una capa independiente mantiene la mira en el centro óptico de la cámara.
+local sights=make("ScreenGui",pg,{Name=NAME.."_Mira",ResetOnSpawn=false,DisplayOrder=86,
+    ScreenInsets=Enum.ScreenInsets.None,ZIndexBehavior=Enum.ZIndexBehavior.Sibling})
+local sight=box(sights,"Centro",0,0,0,0)
+sight.Position=UDim2.fromScale(.5,.5)
+local function drawSight(p,r)
+    p:ClearAllChildren()
+    local c=({white,accent,mint})[cfg.ink]
+    if cfg.shape==1 then
+        for i=0,3 do
+            local a=i*math.pi/2
+            local x,y=math.cos(a),math.sin(a)
+            line(p,x*3,y*3,x*r,y*r,4,dark).BackgroundTransparency=.35
+            line(p,x*3,y*3,x*r,y*r,2,c)
+        end
+        dot(p,0,0,2,c)
+    elseif cfg.shape==2 then
+        dot(p,0,0,r*.58+2,dark).BackgroundTransparency=.35
+        dot(p,0,0,r*.58,c)
+    else
+        ring(p,0,0,r*1.6,4,dark).Transparency=.35
+        ring(p,0,0,r*1.6,2,c)
+        dot(p,0,0,2,c)
+    end
+end
+local function aim()
+    sight.Visible=cfg.reticle
+    if cfg.reticle then drawSight(sight,cfg.radius) end
+end
+aim()
+
+local ui={}
+local page,watch,index= {},{},1
+local tabs={{"Inicio","home"},{"Movimiento","run"},{"Duelo","aim"},{"Imagen","sun"},{"Ajustes","tune"}}
+local refresh,build,go,fold,recenter,change
+local gesture,ignoreTap,arm,scrollAt=nil,0,0,{}
+local stats={"—","—","—"}
+local function observe(fn)
+    table.insert(watch,fn)
+    fn(true)
+end
+local function location(node,x,y,w,h)
+    local size=root.AbsoluteSize
+    node.Position=pos(round(6+max(0,size.X-w-12)*cfg[x]),round(6+max(0,size.Y-h-12)*cfg[y]))
+end
+local function place()
+    location(ui.panel,"px","py",ui.w*ui.z,ui.h*ui.z)
+    location(ui.dot,"bx","by",ui.ds,ui.ds)
+    location(ui.meter,"hx","hy",ui.mw,36)
+end
+local function isPress(input)
+    return input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch
+end
+local function drag(handle,target,x,y,w,h)
+    handle.Active=true
+    handle.InputBegan:Connect(function(input)
+        if cfg.locked or gesture or not isPress(input) then return end
+        gesture={touch=input,init=input.Position,node=target,x=x,y=y,w=w,h=h,
+            x0=target.Position.X.Offset,y0=target.Position.Y.Offset}
+    end)
+end
+local function finishGesture()
+    if not gesture then return end
+    local g=gesture
+    gesture=nil
+    if g.slider then
+        if ui.pane then ui.pane.ScrollingEnabled=true end
+        if g.commit then g.commit() end
+    elseif g.moved then
+        ignoreTap=os.clock()+.18
+        save(g.x) save(g.y)
+        chirp("move")
+    end
+end
+listen(Input.InputChanged,function(i)
+    local g=gesture
+    if not g or (i~=g.touch and not (i.UserInputType==Enum.UserInputType.MouseMovement and
+        g.touch.UserInputType==Enum.UserInputType.MouseButton1)) then return end
+    if g.slider then g.slider(i.Position.X) return end
+    local dx,dy=i.Position.X-g.init.X,i.Position.Y-g.init.Y
+    if not g.moved and dx*dx+dy*dy<25 then return end
+    if not g.moved then g.moved=true chirp("move") end
+    local a=root.AbsoluteSize
+    local mx,my=max(0,a.X-g.w-12),max(0,a.Y-g.h-12)
+    local x,y=clamp(g.x0+dx-6,0,mx),clamp(g.y0+dy-6,0,my)
+    if mx>0 then cfg[g.x]=x/mx end
+    if my>0 then cfg[g.y]=y/my end
+    g.node.Position=pos(round(6+x),round(6+y))
+end)
+listen(Input.InputEnded,function(input)
+    if gesture and (input==gesture.touch or (input.UserInputType==Enum.UserInputType.MouseButton1
+        and gesture.touch.UserInputType==Enum.UserInputType.MouseButton1)) then finishGesture() end
+end)
+listen(Input.WindowFocusReleased,finishGesture)
+
+-- Controles reutilizables. Todas las copias de una opción leen el mismo valor.
+local function section(str)
+    local y=page.y+(page.y>0 and (ui.short and 1 or 5) or 0)
+    label(page.area,"Grupo",1,y,page.w-2,23,str,12,accent,heavy)
+    page.y=y+(ui.short and 26 or 30)
+end
+local function row(name,h,side)
+    local width=side and floor((page.w-10)/2) or page.w
+    local x=side==2 and page.w-width or 0
+    local y=page.y
+    local b=box(page.area,name,x,y,width,h,card,13)
+    rim(b,edge,1,.34)
+    if side~=1 then page.y=y+h+(ui.short and 8 or 10) end
+    return b,width
+end
+local function toggle(k,title,info,symbol,side)
+    local h=info and 62 or (ui.short and 46 or 58)
+    local b,w=row(k,h,side)
+    if w<245 then symbol=nil end
+    local tx=symbol and 54 or 16
+    if symbol then
+        local ico=box(b,"Fondo",11,(h-34)/2,34,34,tint,10)
+        icon(ico,symbol,6,6,accent)
+    end
+    label(b,"Opcion",tx,info and 8 or 0,w-tx-68,info and 24 or h,title,16,white,bold)
+    if info then label(b,"Pista",tx,31,w-tx-63,23,info,13,sub) end
+    local rail=box(b,"Interruptor",w-56,(h-24)/2,42,24,track,12)
+    local knob=dot(rail,12,12,18,white)
+    local hit=button(b,"Alternar_"..k,0,0,w,h)
+    hit.Activated:Connect(function() change(k,not cfg[k]) end)
+    hover(hit)
+    local prev
+    observe(function(first)
+        local on=cfg[k]
+        if on==prev then return end
+        prev=on
+        local d=first and 0 or .19
+        animate(rail,d,{BackgroundColor3=on and active or track})
+        animate(knob,d,{Position=pos(on and 21 or 3,3),BackgroundColor3=on and white or rgb(205,205,222)})
+    end)
+end
+local function arrows(k,title,options)
+    local b,w=row(k,56)
+    local pw=min(170,round(w*.545))
+    local bx=w-pw-9
+    label(b,"Campo",15,0,bx-17,56,title,15,white,bold)
+    local well=box(b,"Selector",bx,8,pw,40,dark,11)
+    local txt=label(well,"Valor",29,0,pw-58,40,"",14,accent,bold,center)
+    local function step(dir)
+        local v=(cfg[k]-1+dir)%#options+1
+        change(k,v)
+    end
+    for _,dir in ipairs({-1,1}) do
+        local hit=button(well,dir<0 and "Anterior" or "Siguiente",dir<0 and 0 or pw-38,-1,38,42)
+        icon(hit,dir<0 and "back" or "next",8,10,sub)
+        hit.Activated:Connect(function() step(dir) end)
+        hover(hit)
+    end
+    local mid=button(well,"Cambiar",38,0,pw-76,40)
+    mid.Activated:Connect(function() step(1) end)
+    observe(function() txt.Text=options[cfg[k]] end)
+end
+local function slider(k,title,lo,hi,step,suffix,formatter)
+    local b,w=row(k,81)
+    local function get()
+        if k=="fov" and cfg[k]==0 then
+            return clamp(round(workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView or 70),lo,hi)
+        end
+        return cfg[k]
+    end
+    local tw=w-124
+    label(b,"Campo",16,5,w-114,29,title,15,white,bold)
+    local value=label(b,"Valor",w-112,5,96,29,"",15,accent,bold,right)
+    local bg=box(b,"Carril",62,52,tw,6,track,4)
+    local fill=box(bg,"Nivel",0,0,0,6,active,4)
+    local thumb=dot(bg,0,3,16,white)
+    rim(thumb,accent,2)
+    local function set(v)
+        v=clamp(lo+round((v-lo)/step)*step,lo,hi)
+        if cfg[k]~=v then change(k,v,true) end
+    end
+    local touch=button(b,"Deslizar_"..k,49,34,w-98,43)
+    touch.Selectable=false
+    touch.InputBegan:Connect(function(input)
+        if gesture or not isPress(input) or bg.AbsoluteSize.X<=0 then return end
+        local function fromX(x)
+            set(lo+clamp((x-bg.AbsolutePosition.X)/bg.AbsoluteSize.X,0,1)*(hi-lo))
+        end
+        ui.pane.ScrollingEnabled=false
+        gesture={slider=fromX,touch=input}
+        fromX(input.Position.X)
+    end)
+    for _,dir in ipairs({-1,1}) do
+        local hit=button(b,dir<0 and "Menos" or "Mas",dir<0 and 5 or w-49,32,44,44)
+        local surface=box(hit,"Boton",5,5,34,34,tint,10)
+        icon(surface,dir<0 and "minus" or "plus",6,6,accent)
+        hit.Activated:Connect(function() set(get()+step*dir) end)
+        hover(hit)
+    end
+    local prior
+    observe(function(first)
+        local v=get()
+        value.Text=formatter and formatter(v) or (tostring(v)..(suffix or ""))
+        if prior==v then return end
+        prior=v
+        local x=round(tw*(v-lo)/(hi-lo))
+        local d=(first or gesture) and 0 or .13
+        animate(fill,d,{Size=pos(x,6)})
+        animate(thumb,d,{Position=pos(x-8,-5)})
+    end)
+end
+local function action(title,fn,primary)
+    local y=page.y
+    local color=primary and deep or card
+    local btn=button(page.area,"Accion",0,y,page.w,48,color,12)
+    rim(btn,primary and active or edge,1,.2)
+    local lab=label(btn,"Nombre",10,0,page.w-20,48,title,15,white,bold,center)
+    hover(btn,color)
+    btn.Activated:Connect(function() chirp("nav") fn() end)
+    page.y=y+58
+    return lab
+end
+
+-- Vistas del panel
+local function hero()
+    local w=page.w
+    local h=ui.short and 83 or 122
+    local compact=w<415
+    local b=box(page.area,"Sesion",0,0,w,h,white,16)
+    local bg=gradient(b,base:Lerp(active,.14),deep,8)
+    bg.Color=ColorSequence.new({
+        ColorSequenceKeypoint.new(0,base:Lerp(active,.105)),
+        ColorSequenceKeypoint.new(.46,base:Lerp(active,.23)),
+        ColorSequenceKeypoint.new(1,deep)
+    })
+    rim(b,accent,1,.65)
+    local x=compact and 16 or 22
+    local stateY=ui.short and 15 or 21
+    dot(b,x+4,stateY,8,mint)
+    label(b,"Estado",x+16,stateY-13,145,26,"SESIÓN EN VIVO",12,white,heavy)
+    local size=(compact or ui.short) and 24 or 30
+    local area=w-(compact and 103 or 160)-x
+    local slot=math.floor(area/3)
+    local labels={"FPS","PING · ms","STUDS/s"}
+    page.nums={}
+    for i=1,3 do
+        local left=x+(i-1)*slot
+        local y=ui.short and 23 or 41
+        page.nums[i]=label(b,"Dato"..i,left,y,slot-4,36,stats[i],size,white,heavy)
+        label(b,"Unidad",left,h-(ui.short and 25 or 32),slot-2,20,labels[i],compact and 10 or 12,sub,bold)
+    end
+    -- Planeta Ø y dos satélites en órbita
+    local cx=w-(compact and 55 or 86)
+    local cy=round(h/2)
+    local r=ui.short and 26 or (compact and 29 or 40)
+    for i=1,13 do
+        local q=(i*41)%97
+        local sx=cx+((i*37)%109-55)*r/38
+        local sy=cy+(q-48)*h/125
+        local d=(i%3==0) and 3 or 2
+        dot(b,sx,sy,d,white).BackgroundTransparency=.32
+    end
+    local function sparkle(a,d,s)
+        line(b,a-s,d,a+s,d,1.5,white)
+        line(b,a,d-s,a,d+s,1.5,white)
+        dot(b,a,d,3,white)
+    end
+    sparkle(cx-r*1.35,cy-r*.78,4)
+    sparkle(cx+r*1.14,cy+r*.8,3)
+    for i=1,3 do
+        ring(b,cx,cy,2*r+i*5,4,accent).Transparency=.84+i*.035
+    end
+    local function orbit(a)
+        local u,v=1.6*r*math.cos(a),r*.39*math.sin(a)
+        return cx+.935*u+.355*v,cy-.355*u+.935*v
+    end
+    local function arc(i,j)
+        for k=i,j do
+            local x1,y1=orbit(k*math.pi/18)
+            local x2,y2=orbit((k+1)*math.pi/18)
+            local o=line(b,x1,y1,x2,y2,1.8,accent)
+            o.Size=pos(o.Size.X.Offset+1,2)
+            o.BackgroundTransparency=.26
+        end
+    end
+    arc(18,35)
+    local ball=dot(b,cx,cy,r*2,white)
+    gradient(ball,accent:Lerp(white,.4),deep:Lerp(dark,.58),65)
+    rim(ball,accent,1.5,.1)
+    mark(ball,r*.33,r*.33,round(r*1.34),white)
+    arc(0,17)
+    local sat=dot(b,cx,cy,6,white)
+    local star=dot(b,cx,cy,4,accent)
+    page.orbit=function(t)
+        local a,d=orbit(t*.82+.45)
+        local u,v=orbit(t*.82+math.pi+.45)
+        sat.Position=pos(a-3,d-3)
+        star.Position=pos(u-2,v-2)
+    end
+    page.orbit(0)
+    page.y=h+(ui.short and 4 or 12)
+end
+local function homePage()
+    hero()
+    section("ACCESOS RÁPIDOS")
+    local columns=ui.wide
+    toggle("light","Modo ligero",nil,"bolt",columns and 1)
+    toggle("reticle","Mira central",nil,"aim",columns and 2)
+    toggle("vivid","Colores vivos",nil,"sun",columns and 1)
+    toggle("stats","Datos en juego",nil,"bars",columns and 2)
+    if ui.short and page.y+32>ui.ph then
+        page.y=page.y-6
+        return
+    end
+    local tip=ui.wide and "Minimiza el panel para ver la mira y los datos en juego." or "Minimiza para ver la mira y los datos."
+    label(page.area,"Consejo",2,page.y+1,page.w-4,23,tip,13,quiet,normalFont,center)
+    page.y=page.y+27
+end
+local function movePage()
+    section("MOVIMIENTO")
+    toggle("speedOn","Velocidad propia","Usa los valores de este panel.")
+    arrows("mode","Modo de carga",{"Normal","Carga","Auto"})
+    slider("normal","Velocidad normal",6,32,1," studs/s")
+    slider("carry","Con carga",6,32,1," studs/s")
+    local b,w=row("Marcha",48)
+    icon(b,"run",13,13,accent)
+    page.speed=label(b,"Actual",46,0,w-53,48,"",14,sub,bold)
+    section("SALTO")
+    arrows("jump","Tipo de salto",{"Normal","Doble","Continuo"})
+    action("Recuperar movimiento inicial",function()
+        for _,k in ipairs({"speedOn","mode","normal","carry","jump"}) do cfg[k]=defaults[k] save(k) end
+        movement() refresh()
+    end)
+end
+local function duelPage()
+    section("DUELO  /  MIRA")
+    toggle("reticle","Mira central","Se muestra al minimizar el panel.")
+    local b,w=row("Prueba",72)
+    local field=box(b,"Fondo",9,8,64,56,dark,10)
+    local view=box(field,"Vista",32,28,0,0)
+    label(b,"Vista",86,8,w-98,29,"Vista previa",15,white,bold)
+    label(b,"Modo",86,34,w-98,24,"Centro de la pantalla",13,sub)
+    local last
+    observe(function()
+        local key=cfg.ink*1000+cfg.shape*100+cfg.radius
+        if key~=last then drawSight(view,cfg.radius) last=key end
+    end)
+    arrows("shape","Forma",{"Cruz","Punto","Anillo"})
+    arrows("ink","Color",{"Blanco","Del tema","Menta"})
+    slider("radius","Tamaño de mira",5,20,1," px")
+    section("TIEMPO DE PRÁCTICA")
+    slider("duration","Duración",15,300,15,nil,clockText)
+    page.clockBtn=action("",function() clockAction() refresh() end,true)
+    action("Reiniciar reloj",function() resetClock() refresh() end)
+end
+local function imagePage()
+    section("IMAGEN  /  ESCENA")
+    arrows("sky","Ambiente",{"Original","Ocaso","Polar","Lila"})
+    toggle("vivid","Colores vivos","Aumenta el contraste y la saturación.")
+    toggle("light","Modo ligero","Reduce sombras y efectos de luz.")
+    section("CÁMARA")
+    slider("fov","Campo de visión",45,110,1,"°")
+    action("Restaurar cámara y ambiente",function()
+        for _,k in ipairs({"sky","fov","light","vivid"}) do cfg[k]=defaults[k] save(k) end
+        graphics(false) ambience() camera() refresh()
+    end)
+    section("INDICADORES")
+    toggle("stats","Datos en juego","FPS, ping y velocidad al minimizar.")
+end
+local function settingsPage()
+    section("ESTILO  /  "..string.upper(skins[cfg.skin][1]))
+    local b,w=row("Paleta",62)
+    for i,s in ipairs(skins) do
+        local a=math.floor((w-16)/5)
+        local btn=button(b,"Tema_"..s[1],8+(i-1)*a,4,a,54)
+        local d=dot(btn,a/2,27,32,white)
+        gradient(d,s[2],s[4],60)
+        if i==cfg.skin then
+            ring(btn,a/2,27,41,2,white)
+            line(d,8,16,14,22,3,white) line(d,13,22,24,10,3,white)
+        end
+        btn.Activated:Connect(function() change("skin",i) end)
+        hover(btn)
+    end
+    toggle("motion","Animaciones","Transiciones y órbita de la portada.")
+    section("SONIDO")
+    toggle("sound","Sonidos del panel","Al navegar, arrastrar o activar.")
+    slider("volume","Volumen",0,100,5,"%")
+    section("PANEL Y BOTÓN FLOTANTE")
+    toggle("locked","Fijar posición","Bloquea el panel, la Ø y los datos.")
+    arrows("hotkey","Minimizar",{"M","H","K","Mayús D."})
+    slider("scale","Tamaño del panel",85,120,5,"%")
+    slider("bubble","Tamaño de la Ø",85,140,5,"%")
+    action("Centrar panel y accesos",function() recenter() end)
+    local reset
+    reset=action("Restablecer ajustes",function()
+        if arm<=os.clock() then
+            arm=os.clock()+3
+            reset.Text="Toca de nuevo para confirmar"
+        else
+            arm=0
+            for k,v in pairs(defaults) do cfg[k]=v save(k) end
+            graphics(false) movement() ambience() camera() resetClock()
+            scrollAt={} index=1
+            build(false)
+        end
+    end)
+    page.reset=reset
+    label(page.area,"Nota",0,page.y,w,26,"Tus ajustes se guardan durante esta partida.",13,sub,normalFont,center)
+    page.y=page.y+30
+end
+local pages={homePage,movePage,duelPage,imagePage,settingsPage}
+local function readings()
+    if page.nums then
+        for i,v in ipairs(page.nums) do v.Text=stats[i] end
+    end
+    if page.speed then
+        local mode=cfg.speedOn and (carrying() and "Carga" or "Normal") or "Del juego"
+        if cfg.speedOn and cfg.mode==3 then mode="Auto · "..mode end
+        page.speed.Text=mode.."    /    "..(hum and tostring(round(hum.WalkSpeed)) or "—").." studs/s"
+    end
+    local t=clockText(seconds())
+    if page.clockBtn then
+        local cmd=running and "Pausar" or ((remaining>0 and remaining<cfg.duration) and "Continuar" or "Iniciar")
+        page.clockBtn.Text=cmd.."    ·    "..((not running and remaining<=0) and clockText(cfg.duration) or t)
+    end
+    local hasTime=running or (remaining>0 and remaining<cfg.duration) or os.clock()<notice
+    local meter=ui.meter
+    if not meter then return end
+    meter.Visible=folded and (cfg.stats or hasTime)
+    local txt=cfg.stats and (stats[1].." FPS   ·   "..stats[2].." ms   ·   "..stats[3].." u/s") or ""
+    if hasTime then
+        txt=txt..(cfg.stats and "    |    " or "")..(os.clock()<notice and "¡Tiempo!" or t)
+    end
+    ui.readout.Text=txt
+    ui.readout.TextColor3=(hasTime and seconds()<=5) and rgb(255,176,154) or white
+    if page.reset and arm>0 and os.clock()>=arm then
+        arm=0 page.reset.Text="Restablecer ajustes"
+    end
+end
+refresh=function()
+    if not ui.panel then return end
+    for _,fn in ipairs(watch) do fn(false) end
+    ui.speaker.Visible=cfg.sound and cfg.volume>0
+    ui.silent.Visible=not ui.speaker.Visible
+    if ui.hint then
+        local h=hotkeys[cfg.hotkey]
+        ui.hint.Text=cfg.locked and "Posición fija" or (Input.TouchEnabled and "Arrastra el logo" or
+            ((h=="RightShift" and "⇧" or h).."   ·   Minimizar"))
+    end
+    sights.Enabled=folded and cfg.reticle
+    readings()
+end
+recenter=function()
+    for _,k in ipairs({"px","py","bx","by","hx","hy"}) do cfg[k]=defaults[k] save(k) end
+    place()
+end
+local function rememberScroll()
+    if ui.pane and ui.pane.Parent and ui.shown then scrollAt[ui.shown]=ui.pane.CanvasPosition.Y end
+end
+go=function(request,first)
+    if not first and index==request then chirp("focus") return end
+    if not first then rememberScroll() chirp("nav") end
+    index=request
+    ui.shown=index
+    arm=0
+    for i,item in ipairs(ui.items) do
+        local on=(i==index)
+        item.dim.Visible=not on
+        item.bright.Visible=on
+        item.txt.TextColor3=on and white or sub
+    end
+    local sel=ui.items[index].btn.Position
+    animate(ui.marker,first and 0 or .23,{Position=sel})
+    if ui.pane then ui.pane:Destroy() end
+    watch={}
+    local pane=make("ScrollingFrame",ui.panel,{Name=tabs[index][1],
+        Size=pos(ui.pw,ui.ph),Position=pos(ui.ax,ui.ay),BackgroundTransparency=1,BorderSizePixel=0,
+        ScrollBarThickness=3,ScrollBarImageColor3=accent,ScrollBarImageTransparency=.34,
+        ScrollingDirection=Enum.ScrollingDirection.Y,CanvasSize=pos(0,0),
+        ClipsDescendants=true,Active=true,ElasticBehavior=Enum.ElasticBehavior.WhenScrollable})
+    ui.pane=pane
+    local area=box(pane,"Opciones",2,first and 2 or 14,ui.pw-11,ui.ph)
+    page={area=area,w=ui.pw-11,y=0}
+    pages[index]()
+    area.Size=pos(page.w,page.y+3)
+    pane.CanvasSize=pos(0,page.y+5)
+    pane.CanvasPosition=vec(0,clamp(scrollAt[index] or 0,0,max(0,(page.y+5-ui.ph)*ui.z)))
+    if not first then animate(area,.21,{Position=pos(2,2)}) end
+    local lastY=pane.CanvasPosition.Y
+    pane:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+        local y=pane.CanvasPosition.Y
+        if math.abs(y-lastY)>100 and not gesture then
+            lastY=y
+            chirp("focus")
+        end
+    end)
+    refresh()
+end
+
+local function navigation()
+    local wide,w,h=ui.wide,ui.w,ui.h
+    local left,top=wide and 14 or 8,wide and 76 or h-64
+    local cell=wide and 148 or floor((w-16)/5)
+    local bh=wide and min(48,floor((h-101)/5)) or 54
+    local nav=box(ui.panel,"Secciones",left,top,wide and 148 or w-16,wide and h-top-8 or 54)
+    ui.marker=box(nav,"Seleccion",0,0,cell,bh,tint,12)
+    rim(ui.marker,active,1,.48)
+    if wide then
+        box(ui.marker,"Raya",0,(bh-20)/2,3,20,accent,2)
+    else
+        box(ui.marker,"Raya",(cell-22)/2,0,22,3,accent,2)
+    end
+    ui.items={}
+    for i,tab in ipairs(tabs) do
+        local x=wide and 0 or (i-1)*cell
+        local y=wide and (i-1)*(bh+5) or 0
+        local b=button(nav,"Ir_"..tab[1],x,y,cell,bh)
+        local ix,iy=wide and 13 or (cell-22)/2,wide and (bh-22)/2 or 5
+        local item={btn=b,dim=icon(b,tab[2],ix,iy,quiet),bright=icon(b,tab[2],ix,iy,accent)}
+        if wide then
+            item.txt=label(b,"Nombre",46,0,cell-49,bh,tab[1],15,sub,bold)
+        else
+            local short=(i==2 and cell<68) and "Mover" or tab[1]
+            item.txt=label(b,"Nombre",0,28,cell,21,short,i==2 and 11 or 12,sub,bold,center)
+        end
+        b.Activated:Connect(function() if not gesture then go(i) end end)
+        hover(b)
+        ui.items[i]=item
+    end
+    if wide then
+        box(ui.panel,"Borde",175,64,1,h-80,edge).BackgroundTransparency=.35
+        if h>=400 then
+            ui.hint=label(ui.panel,"Atajo",15,h-48,146,28,"",13,quiet,normalFont,center)
+        end
+    else
+        box(ui.panel,"Borde",14,h-72,w-28,1,edge)
+    end
+end
+local function header()
+    local w=ui.w
+    local grip=box(ui.panel,"Arrastrar",0,0,w-105,60)
+    local emblem=box(grip,"Marca",17,12,36,36,white,11)
+    gradient(emblem,accent,deep,45)
+    mark(emblem,3,3,30,white)
+    label(grip,"MarcaTexto",63,0,95,60,"EXØTIC",23,white,heavy)
+    local badge=box(grip,"Edicion",156,19,59,22,tint,7)
+    label(badge,"Texto",0,0,59,22,"DUELS",12,accent,heavy,center)
+    if ui.wide then
+        for i=0,2 do
+            for j=0,1 do dot(grip,w/2-7+i*7,26+j*7,3,quiet).BackgroundTransparency=.32 end
+        end
+    end
+    drag(grip,ui.panel,"px","py",w*ui.z,ui.h*ui.z)
+    local mute=button(ui.panel,"Audio",w-101,8,43,43,card,12)
+    ui.speaker=icon(mute,"sound",10,10,accent)
+    ui.silent=icon(mute,"mute",10,10,quiet)
+    mute.Activated:Connect(function()
+        if cfg.volume==0 then cfg.volume=defaults.volume save("volume") change("sound",true)
+        else change("sound",not cfg.sound) end
+    end)
+    hover(mute,card)
+    local mini=button(ui.panel,"Minimizar",w-51,8,43,43,card,12)
+    icon(mini,"minus",10,10,white)
+    mini.Activated:Connect(function() fold(true) end)
+    hover(mini,card)
+    box(ui.panel,"Separador",16,60,w-32,1,edge).BackgroundTransparency=.18
+end
+local function overlays()
+    local d=round(54*cfg.bubble/100)
+    ui.ds=d
+    local btn=button(root,"Abrir_EXOTIC",0,0,d,d,white,round(d*.32))
+    ui.dot=btn
+    btn.ZIndex=2
+    gradient(btn,accent,deep,65)
+    rim(btn,accent,1.8,.18)
+    mark(btn,d*.09,d*.09,d*.82,white)
+    drag(btn,btn,"bx","by",d,d)
+    btn.Visible=folded
+    btn.Activated:Connect(function()
+        if os.clock()>=ignoreTap and not (gesture and gesture.moved) then fold(false) end
+    end)
+    ui.mw=min(279,max(160,root.AbsoluteSize.X-12))
+    local m=box(root,"Marcador",0,0,ui.mw,36,base,14)
+    ui.meter=m
+    m.BackgroundTransparency=.08
+    rim(m,active,1,.16)
+    mark(m,8,7,22,accent)
+    ui.readout=label(m,"Datos",32,0,ui.mw-39,36,"",ui.mw<260 and 12 or 14,white,bold,center)
+    drag(m,m,"hx","hy",ui.mw,36)
+    m.Visible=false
+end
+local function layout()
+    local a=root.AbsoluteSize
+    local maxW,maxH=max(50,a.X-18),max(50,a.Y-18)
+    ui.wide=maxW>=572 or (maxW>maxH*1.35 and maxH<400)
+    local wide=ui.wide
+    local desired=cfg.scale/100
+    local minW,minH=wide and 624 or 342,wide and 308 or 408
+    local z=min(desired,maxW/minW,maxH/minH)
+    ui.z=z
+    ui.w=min(wide and 748 or 402,floor(maxW/z+.001))
+    ui.h=min(wide and 438 or 635,floor(maxH/z+.001))
+    ui.short=wide and ui.h<410
+    ui.ax=wide and 191 or 12
+    ui.ay=wide and 76 or 73
+    ui.pw=ui.w-ui.ax-(wide and 9 or 6)
+    ui.ph=ui.h-ui.ay-(wide and 12 or 80)
+end
+build=function(keep)
+    if stopped or root.AbsoluteSize.X<2 or root.AbsoluteSize.Y<2 then return end
+    if keep then rememberScroll() end
+    gesture=nil
+    root:ClearAllChildren()
+    ui={}
+    palette()
+    layout()
+    local panel=box(root,"EXOTIC",0,0,ui.w,ui.h,base,22)
+    panel.Active=true
+    ui.panel=panel
+    rim(panel,accent:Lerp(base,.56),1.4,.15)
+    make("UIScale",panel,{Scale=ui.z})
+    panel.Visible=not folded
+    header()
+    navigation()
+    overlays()
+    aim()
+    place()
+    go(index,true)
+end
+fold=function(hide)
+    if stopped or hide==folded or not ui.panel then return end
+    finishGesture()
+    folded=hide
+    local panel,btn=ui.panel,ui.dot
+    local node=hide and btn or panel
+    local from=node.Position
+    panel.Visible=not hide
+    btn.Visible=hide
+    if cfg.motion then
+        node.Position=pos(from.X.Offset,from.Y.Offset+12)
+        animate(node,.2,{Position=from})
+    end
+    chirp(hide and "off" or "open")
+    refresh()
+end
+change=function(k,v,sliding)
+    local prev=cfg[k]
+    if k=="sound" and not v then chirp("off") end
+    cfg[k]=v
+    save(k)
+    if k=="light" then graphics(v)
+    elseif k=="sky" or k=="vivid" then ambience()
+    elseif k=="fov" then camera()
+    elseif k=="normal" or k=="carry" or k=="mode" or k=="speedOn" then
+        if k~="speedOn" and not cfg.speedOn then cfg.speedOn=true save("speedOn") end
+        movement()
+    elseif k=="jump" then air=0
+    elseif k=="duration" then resetClock()
+    elseif k=="reticle" or k=="radius" or k=="shape" or k=="ink" then aim()
+    elseif k=="sound" and v and cfg.volume==0 then cfg.volume=defaults.volume save("volume")
+    elseif k=="volume" then cfg.sound=v>0 save("sound")
+    end
+    if sliding then chirp("slide")
+    elseif type(v)=="boolean" then chirp(v and "on" or "off")
+    else chirp("nav") end
+    if k=="skin" or k=="scale" or k=="bubble" then
+        local function reflow() build(true) end
+        if gesture and gesture.slider then
+            gesture.commit=reflow
+        elseif v~=prev then
+            reflow()
+            return
+        end
+    end
+    refresh()
+end
+
+-- Ciclo de vida y lecturas. Una única conexión por fotograma.
+local elapsed,frames,orbitElapsed,readElapsed=0,0,0,0
+local function update(dt)
+    elapsed=elapsed+dt
+    frames=frames+1
+    readElapsed=readElapsed+dt
+    if elapsed>=.5 then
+        if not folded or cfg.stats then
+            stats[1]=tostring(round(frames/elapsed))
+            local ok,n=pcall(function() return player:GetNetworkPing() end)
+            stats[2]=ok and type(n)=="number" and n>0 and tostring(round(n*1000)) or "—"
+            local part=char and char:FindFirstChild("HumanoidRootPart")
+            local vel=part and part.AssemblyLinearVelocity
+            stats[3]=vel and tostring(round(math.sqrt(vel.X*vel.X+vel.Z*vel.Z))) or "—"
+        end
+        frames,elapsed=0,0
+    end
+    if running and os.clock()>=finish then
+        running,remaining,notice=false,0,os.clock()+3
+        chirp("done")
+    end
+    if readElapsed>=.125 then readings() readElapsed=0 end
+    if not folded and page.orbit and cfg.motion and not cfg.light then
+        orbitElapsed=orbitElapsed+dt
+        if orbitElapsed>=1/30 then page.orbit(os.clock()) orbitElapsed=0 end
+    end
+end
+local function cleanup(destroy)
+    if stopped then return end
+    stopped=true
+    disconnect(conns) disconnect(characterConns)
+    releaseSpeed() releaseCamera() graphics(false)
+    if savedTime~=nil and math.abs(Lighting.ClockTime-setTime)<.01 then Lighting.ClockTime=savedTime end
+    tone:Destroy()
+    sights:Destroy()
+    if destroy and gui.Parent then gui:Destroy() end
+end
+listen(dispose.Event,function() cleanup(true) end)
+listen(gui.Destroying,function() cleanup(false) end)
+listen(script.Destroying,function() cleanup(true) end)
+listen(Input.InputBegan,function(i,used)
+    if used or Input:GetFocusedTextBox() or i.UserInputType~=Enum.UserInputType.Keyboard then return end
+    if i.KeyCode.Name==hotkeys[cfg.hotkey] then fold(not folded) end
+end)
+local pending=false
+listen(root:GetPropertyChangedSignal("AbsoluteSize"),function()
+    if pending then return end
+    pending=true
+    task.defer(function()
+        pending=false
+        if not stopped then build(true) end
+    end)
+end)
+build(false)
+listen(Run.RenderStepped,update)
