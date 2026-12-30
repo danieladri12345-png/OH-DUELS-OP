@@ -1,4 +1,4 @@
--- EXØTIC   /   DUELS                                         v1.0
+-- EXØTIC   /   DUELS                                         v1.0.1
 -- Roblox Studio | LocalScript en StarterPlayer > StarterPlayerScripts.
 -- Pulsa Jugar. Arrastra la cabecera. Toca la raya para minimizar y la Ø para abrir.
 -- El atajo inicial es M. Los ajustes se conservan al reaparecer en esta sesión.
@@ -15,14 +15,35 @@ local Input = game:GetService("UserInputService")
 local Run = game:GetService("RunService")
 local Tween = game:GetService("TweenService")
 local Lighting = game:GetService("Lighting")
+if not Run:IsClient() then
+    warn("[EXØTIC] El panel necesita el cliente de Roblox.")
+    return
+end
 local player = Players.LocalPlayer
-if not player or not Run:IsClient() then return end
-local pg = player:WaitForChild("PlayerGui")
+if not player then
+    local deadline = os.clock()+15
+    repeat
+        task.wait(.1)
+        player=Players.LocalPlayer
+    until player or os.clock()>=deadline
+    if not player then
+        warn("[EXØTIC] El jugador aún no está disponible. Espera a entrar en la partida.")
+        return
+    end
+end
+local pg = player:WaitForChild("PlayerGui",15)
+if not pg then
+    warn("[EXØTIC] No se ha cargado PlayerGui.")
+    return
+end
 local NAME = "EXOTIC_Duels"
 local CLICK = "rbxassetid://113397864512278" -- UI Click 1, @0FFZ3TI
 local lastGui = pg:FindFirstChild(NAME)
 if lastGui then
-    if lastGui:GetAttribute("ExoticPanel") ~= 1 then return end
+    if lastGui:GetAttribute("ExoticPanel") ~= 1 then
+        warn("[EXØTIC] Otra interfaz ya utiliza el nombre "..NAME..".")
+        return
+    end
     local stop = lastGui:FindFirstChild("Dispose")
     if stop and stop:IsA("BindableEvent") then stop:Fire() end
     if lastGui.Parent then lastGui:Destroy() end
@@ -1100,7 +1121,11 @@ local function cleanup(destroy)
 end
 listen(dispose.Event,function() cleanup(true) end)
 listen(gui.Destroying,function() cleanup(false) end)
-listen(script.Destroying,function() cleanup(true) end)
+-- El código cargado como texto puede no tener una instancia de origen.
+-- En ese caso, el propio panel sigue gestionando su cierre y la limpieza.
+if script and script.Parent and script.Destroying then
+    listen(script.Destroying,function() cleanup(true) end)
+end
 listen(Input.InputBegan,function(i,used)
     if used or Input:GetFocusedTextBox() or i.UserInputType~=Enum.UserInputType.Keyboard then return end
     if i.KeyCode.Name==hotkeys[cfg.hotkey] then fold(not folded) end
