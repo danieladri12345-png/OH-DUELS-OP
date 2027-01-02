@@ -1,7 +1,7 @@
 -- EXØTIC • DNS LAGGER  /  interfaz local
 -- Roblox Studio · StarterPlayer > StarterPlayerScripts > LocalScript
 -- Power y Delay cambian la onda visual y, a la vez, el paquete que se manda al servidor.
--- Los ajustes se conservan al volver a abrir el panel durante la misma partida.
+-- Guarda en la partida actual. En Ajustes > Código puedes copiar el perfil y recuperarlo en otra.
 -- Arrastra el encabezado. El candado fija la posición y la flecha pliega el panel.
 -- Toca una cifra para editarla. F alterna la visualización hasta que elijas otra tecla.
 
@@ -23,7 +23,7 @@ local white = rgb(255,255,255)
 local ink, lilac, muted = rgb(246,244,255), rgb(198,166,255), rgb(177,168,204)
 local mint, dark, violet = rgb(93,243,202), rgb(15,13,28), rgb(136,79,255)
 local rim, well = rgb(72,59,101), rgb(19,15,34)
-local W, H, MW, MH = 360, 276, 208, 58
+local W, H, MW, MH = 360, 276, 220, 111
 local live = {}
 local visual = {enabled=false, power=4.2, delay=0.151, key=Enum.KeyCode.F, motion=true,
     locked=false, compact=false, zoom=1, page="main"}
@@ -34,11 +34,9 @@ local visual = {enabled=false, power=4.2, delay=0.151, key=Enum.KeyCode.F, motio
 -- Un buffer crudo por ciclo, enviado como unico argumento de FireServer. power son
 -- bytes (la cifra de la interfaz va en millones) y delay son segundos entre ciclos.
 -- La resolucion del remote es 809 → slot 6 → nombre hasheado, y se reintenta sola.
+-- El gate de integridad NO aborta: solo deja el resultado en Engine.hooked.
 -- ═══════════════════════════════════════════════════════════════════════════════════
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-local ENGINE_POWER_MIN, ENGINE_POWER_MAX = 100000, 50000000
-local ENGINE_DELAY_MIN, ENGINE_DELAY_MAX = 0.01, 10
 
 local Engine = {}
 Engine.running = false
@@ -55,6 +53,57 @@ Engine.custom = 0.151
 Engine.customPower = 4200000
 Engine.cache = nil
 Engine.cacheKey = nil
+
+-- Solo aborta con una deteccion AFIRMATIVA de hook; se llama dentro de pcall y el
+-- resultado se guarda, asi que nunca se lleva por delante la interfaz.
+local function integrityGate()
+    local isfh = isfunctionhooked
+    if type(isfh) ~= "function" and type(syn) == "table" then isfh = syn.isfunctionhooked end
+    local isCC = iscclosure
+    local watched = {}
+    local function add(fn) if type(fn) == "function" then watched[#watched+1] = fn end end
+    add(loadstring)
+    add(Instance.new)
+    add(game.GetService)
+    add(game.FindFirstChild)
+    local okRe, re = pcall(Instance.new, "RemoteEvent")
+    if okRe and typeof(re) == "Instance" then
+        add(re.FireServer)
+        pcall(function() re:Destroy() end)
+    end
+    if type(isfh) == "function" then
+        for _, fn in ipairs(watched) do
+            local ok, hooked = pcall(isfh, fn)
+            if ok and hooked == true then return false end
+        end
+    end
+    if type(isCC) == "function" then
+        local natives = { Instance.new, game.GetService, game.FindFirstChild }
+        local okRe2, re2 = pcall(Instance.new, "RemoteEvent")
+        if okRe2 and typeof(re2) == "Instance" then
+            natives[#natives+1] = re2.FireServer
+            pcall(function() re2:Destroy() end)
+        end
+        for _, fn in ipairs(natives) do
+            if type(fn) == "function" then
+                local ok, isC = pcall(isCC, fn)
+                if ok and isC == false then return false end
+            end
+        end
+    end
+    if type(getrawmetatable) == "function" and type(isCC) == "function" then
+        local okMt, mt = pcall(getrawmetatable, game)
+        if okMt and type(mt) == "table" then
+            local nc = rawget(mt, "__namecall")
+            if type(nc) == "function" then
+                local okC, isC = pcall(isCC, nc)
+                if okC and isC == false then return false end
+            end
+        end
+    end
+    return true
+end
+Engine.hooked = pcall(integrityGate)
 
 -- [remote plano c6425381-a7ec-4433-aaf9-4992e641a82c | source: getRemote() del operador]
 -- Resolver por nombre hasheado: entorno limpio + hilo limpio + categoria de memoria, para
@@ -242,31 +291,25 @@ end
 -- [remote dns/packet | source: CZ Hub "unpatched dns/packet remotes" | indice 809]
 -- 809 es el primario; el slot 6 y el resolver hasheado quedan detras para que una build
 -- reordenada degrade al comportamiento anterior en vez de quedarse sin remote.
-local Event = nil
-
-local function resolveSlot(idx)
-    local ok, r = pcall(function()
-        local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
-        if not pkgs then return nil end
-        local net = pkgs:WaitForChild("Net", 5)
-        if not net then return nil end
-        local e = net:GetChildren()[idx]
-        if e and typeof(e) == "Instance" then return e end
-        return nil
-    end)
-    if ok and typeof(r) == "Instance" then return r end
-    return nil
-end
-
-local function resolveHashed()
-    local ok, _, remote = pcall(getRemote)
-    if ok and typeof(remote) == "Instance" then return remote end
-    return nil
-end
-
 local function resolveRemote()
-    Event = resolveSlot(809) or resolveSlot(6) or resolveHashed()
-    return Event
+    local found
+    for _, idx in ipairs({ 809, 6 }) do
+        local ok, r = pcall(function()
+            local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
+            if not pkgs then return nil end
+            local net = pkgs:WaitForChild("Net", 5)
+            if not net then return nil end
+            local e = net:GetChildren()[idx]
+            if e and typeof(e) == "Instance" then return e end
+            return nil
+        end)
+        if ok and typeof(r) == "Instance" then found = r break end
+    end
+    if not found then
+        local ok, _, remote = pcall(getRemote)
+        if ok and typeof(remote) == "Instance" then found = remote end
+    end
+    return found
 end
 
 local function tryResolveAsync()
@@ -337,10 +380,11 @@ function Engine.stop()
     Engine.thread = nil
 end
 
--- vuelca la cifra de la interfaz al motor: power va en millones, el motor en bytes
+-- Vuelca la cifra de la interfaz al motor: power va en millones (100k..50M de bytes)
+-- y delay en segundos (0.01..10). Se llama en cada cambio, nunca en bucle.
 local function pushValues()
-    Engine.customPower = math.clamp(math.floor(visual.power * 1000000 + 0.5), ENGINE_POWER_MIN, ENGINE_POWER_MAX)
-    Engine.custom = math.clamp(visual.delay, ENGINE_DELAY_MIN, ENGINE_DELAY_MAX)
+    Engine.customPower = math.clamp(math.floor(visual.power * 1000000 + 0.5), 100000, 50000000)
+    Engine.custom = math.clamp(visual.delay, 0.01, 10)
     Engine.power, Engine.delay = Engine.customPower, Engine.custom
 end
 
@@ -579,6 +623,75 @@ circle(stats,"Halo",18,17.5,16,mint,.87)
 circle(stats,"Signal",18,17.5,7,mint)
 local fps=label(stats,"FPS","-- FPS",32,0,63,35,13,mint,left)
 local ping=label(stats,"Ping","-- ms",268,0,61,35,13,ink,left)
+-- El medidor se monta antes de las demás pantallas y no comparte el bucle de la onda.
+-- Los FPS cuentan fotogramas de render, no pasos de física. Se usa el tiempo real.
+do
+    local renders=0
+    local started=os.clock()
+    local statsOK,statsService=pcall(function() return game:GetService("Stats") end)
+    local function finite(v)
+        return type(v)=="number" and v>=0 and v<math.huge
+    end
+    local function latency()
+        local ok,seconds=pcall(function() return player:GetNetworkPing() end)
+        if ok and finite(seconds) and seconds>0 then return seconds*1000,false end
+        -- Alternativa local si está disponible. Data Ping también incluye el procesado.
+        if statsOK and statsService then
+            local got,value=pcall(function()
+                local network=statsService:FindFirstChild("Network")
+                local items=network and network:FindFirstChild("ServerStatsItem")
+                local item=items and items:FindFirstChild("Data Ping")
+                if item then return item:GetValue() end
+            end)
+            if got and finite(value) and value>0 then return value,true end
+        end
+        if ok and seconds==0 then return 0,false end
+        return nil,false
+    end
+    local function refreshPing()
+        local ms,approx=latency()
+        local str="-- ms"
+        if ms then
+            local value=math.round(ms)
+            str=(approx and "~" or "")..(value>9999 and "9999+" or tostring(value)).." ms"
+        end
+        ping.TextSize=#str>7 and 10 or (#str>6 and 12 or 13)
+        ping.Text=str
+    end
+    local function count()
+        renders+=1
+    end
+    local success=pcall(function() connect(Run.PreRender,count) end)
+    if not success then connect(Run.RenderStepped,count) end
+    local function restart()
+        started=os.clock()
+        renders=0
+        fps.Text="-- FPS"
+        refreshPing()
+    end
+    connect(Run.Heartbeat,function()
+        local now=os.clock()
+        local window=now-started
+        if window<.5 then return end
+        if window>2.5 then restart() return end
+        local rate=renders>0 and renders/window or nil
+        started,renders=now,0
+        if not rate and statsOK and statsService then
+            local got,t=pcall(function() return statsService.FrameTime end)
+            if got and finite(t) and t>0 then rate=1/t end
+        end
+        if finite(rate) then
+            fps.TextSize=rate>=1000 and 11 or 13
+            fps.Text=tostring(math.round(rate)).." FPS"
+        else
+            fps.Text="-- FPS"
+        end
+        refreshPing()
+    end)
+    connect(Input.WindowFocused,restart)
+    restart()
+end
+
 for i=0,3 do
     local h=4+i*3
     frame(stats,"Reception",244+i*4,24-h,2.6,h,lilac,1.3)
@@ -618,13 +731,32 @@ local cap=inset(bind,262,5,64,29)
 local shortcut=label(cap,"Shortcut","F",0,-1,64,29,15,lilac)
 line(cap,23,25,41,25,1.3,lilac,.55)
 
--- La cápsula mantiene el interruptor aun con el panel plegado.
-local smallGrab=frame(pill,"Drag",0,0,107,MH)
+-- Encabezado y botón de acción separados en la vista plegada.
+local smallGrab=frame(pill,"Drag",0,0,167,59)
 smallGrab.Active=true
-mark(smallGrab,33,29)
-label(smallGrab,"Wordmark","EXØTIC",63,10,62,21,13,ink,left,Enum.Font.GothamBlack)
-local status=label(smallGrab,"Status","OFF",64,28,50,18,11,muted,left)
-local miniButton=button(pill,"QuickToggle",115,5,48,48)
+mark(smallGrab,37,30)
+label(smallGrab,"Wordmark","EXØTIC",71,10,95,23,18,ink,left,Enum.Font.GothamBlack)
+label(smallGrab,"Subtitle","DNS LAGGER",72,31,96,16,10,lilac,left)
+flare(smallGrab,155,15,3)
+for _,dot in ipairs({{14,11},{60,49},{149,41},{160,31},{69,8},{167,51},{194,8}}) do
+    circle(pill,"Dust",dot[1],dot[2],1.2,lilac,.4)
+end
+local unfold=tool(pill,"Expand",170,12)
+arrow(unfold,18,18,false)
+local miniButton=button(pill,"QuickToggle",11,59,198,41,white,21)
+local miniGradient=gradient(miniButton,{violet,lilac})
+local miniEdge=edge(miniButton,lilac,1)
+local miniGlyph=frame(miniButton,"Mark",49,10,20,20)
+local miniParts=powerSymbol(miniGlyph,10,10,white)
+local status=label(miniButton,"Action","ENABLE",71,0,86,41,15,white,nil,Enum.Font.GothamBold)
+local function switchMini(on)
+    local tint=on and rgb(11,39,42) or white
+    miniGradient.Color=actionPaint.Color
+    miniEdge.Color=actionEdge.Color
+    status.Text=on and "DISABLE" or "ENABLE"
+    status.TextColor3=tint
+    for _,piece in ipairs(miniParts) do piece.BackgroundColor3=tint end
+end
 local function toggle(p,x,y)
     local track=frame(p,"Track",x,y,40,23,rgb(82,73,109),12)
     local knob=circle(track,"Knob",11.5,11.5,17,white)
@@ -633,9 +765,6 @@ local function toggle(p,x,y)
         animate(knob,{Position=pt(on and 20 or 3,3)})
     end
 end
-local switchMini=toggle(miniButton,4,12.5)
-local unfold=button(pill,"Expand",164,7,40,44)
-arrow(unfold,19,22,false)
 
 -- Páginas secundarias. Los ajustes se conservan en PlayerGui durante la partida.
 local function heading(p,str)
@@ -662,17 +791,36 @@ local function step(p,name,x,y,size,plus)
     return b
 end
 heading(settings,"Ajustes")
-local sizes=frame(settings,"Size",0,34,332,51,rgb(39,31,59),14)
+local profileButton=button(settings,"OpenProfile",178,-5,83,36)
+label(profileButton,"Label","Código",0,0,83,36,13,lilac)
+line(settings,262,6,262,21,1,rim)
+local done=button(settings,"Done",264,-5,68,36)
+label(done,"Label","Listo",1,0,67,36,13,mint)
+local sizes=frame(settings,"Size",0,34,332,45,rgb(39,31,59),13)
 edge(sizes,rim)
-label(sizes,"Label","Escala",14,0,123,51,14,ink,left)
-local smaller=step(sizes,"Smaller",166,6,39,false)
-local bigger=step(sizes,"Bigger",287,6,39,true)
-local percent=label(sizes,"Percentage","100%",205,0,82,51,15,lilac)
-local motion=card(settings,"Motion",0,94,332,50)
-label(motion,"Label","Animaciones",14,0,201,50,14,ink,left)
-local switchMotion=toggle(motion,278,13.5)
-local reset=action(settings,"Reset","Restablecer",0,157,161,false)
-local done=action(settings,"Done","Listo",171,157,161,true)
+label(sizes,"Label","Escala",14,0,123,45,14,ink,left)
+local smaller=step(sizes,"Smaller",166,4,37,false)
+local bigger=step(sizes,"Bigger",289,4,37,true)
+local percent=label(sizes,"Percentage","100%",203,0,86,45,15,lilac)
+local motion=card(settings,"Motion",0,87,332,42)
+label(motion,"Label","Animaciones",14,0,201,42,14,ink,left)
+local switchMotion=toggle(motion,278,9.5)
+local saveHint=label(settings,"SaveStatus","",2,130,328,26,11,muted)
+local saveButton=action(settings,"Save","Guardar configuración",0,157,207,true)
+local reset=action(settings,"Reset","Restablecer",216,157,116,false)
+
+-- Copia portátil sin enlaces ni datos de cuenta. Solo admite valores numéricos y una letra.
+local profile=page("profile")
+heading(profile,"Código de ajustes")
+local copyTip=label(profile,"Tip","Copia el código o pega uno que hayas guardado.",1,29,330,31,12,muted,left)
+local codeBox=new("TextBox",profile,{Name="ProfileCode",Position=pt(0,66),Size=pt(332,46),
+    Text="",TextColor3=ink,BackgroundColor3=well,BorderSizePixel=0,ClearTextOnFocus=false,
+    MultiLine=false,Font=Enum.Font.Code,TextSize=13})
+round(codeBox,12)
+edge(codeBox,rim)
+local feedback=label(profile,"Feedback","",0,117,332,31,12,lilac)
+local backProfile=action(profile,"Back","Volver",0,157,161,false)
+local importButton=action(profile,"Import","Aplicar código",171,157,161,true)
 heading(keys,"Elegir tecla")
 local cancelKeys=button(keys,"CancelKey",239,-5,93,36)
 label(cancelKeys,"Label","Cancelar",0,0,91,36,13,lilac,Enum.TextXAlignment.Right)
@@ -712,15 +860,59 @@ local applyValue=action(numeric,"ApplyValue","Listo",171,157,161,true)
 local posX,posY=1,0
 local drag,slide=nil,nil
 
-local function saveUI()
-    local prefs={height=visual.power,rhythm=visual.delay,letter=visual.key.Name,
+local function valid(n,a,b)
+    return type(n)=="number" and n>=a and n<=b
+end
+local function validProfile(p)
+    return type(p)=="table" and valid(p.height,0,10) and valid(p.rhythm,.01,1)
+        and valid(p.scale,.75,1.25) and valid(p.x,0,1) and valid(p.y,0,1)
+        and type(p.motion)=="boolean" and type(p.locked)=="boolean"
+        and type(p.letter)=="string" and keyButtons[p.letter]~=nil
+end
+local function currentProfile()
+    return {height=visual.power,rhythm=visual.delay,letter=visual.key.Name,
         scale=visual.zoom,motion=visual.motion,locked=visual.locked,x=posX,y=posY}
-    for k,v in pairs(prefs) do
-        if playerGui:GetAttribute(cachePrefix..k)~=v then
-            playerGui:SetAttribute(cachePrefix..k,v)
+end
+local function showSave(message,color)
+    saveHint.Text=message
+    saveHint.TextColor3=color or muted
+end
+local function pack(p)
+    return string.format("EX2-%d-%d-%s-%d-%d%d-%d-%d",math.round(p.height*10),
+        math.round(p.rhythm*1000),p.letter,math.round(p.scale*100),p.motion and 1 or 0,
+        p.locked and 1 or 0,math.round(p.x*10000),math.round(p.y*10000))
+end
+local function decode(text)
+    if type(text)~="string" or #text>60 then return end
+    local a,b,k,z,m,l,x,y=text:upper():match("^%s*EX2%-(%d+)%-(%d+)%-([A-Z])%-(%d+)%-([01])([01])%-(%d+)%-(%d+)%s*$")
+    if not a then return end
+    local result={height=tonumber(a)/10,rhythm=tonumber(b)/1000,letter=k,
+        scale=tonumber(z)/100,motion=m=="1",locked=l=="1",x=tonumber(x)/10000,y=tonumber(y)/10000}
+    if validProfile(result) then return result end
+end
+local function readUI()
+    local prefs={}
+    for k in pairs(currentProfile()) do prefs[k]=playerGui:GetAttribute(cachePrefix..k) end
+    return prefs
+end
+local function saveUI(manual)
+    local prefs=currentProfile()
+    local ok=pcall(function()
+        for k,v in pairs(prefs) do
+            if playerGui:GetAttribute(cachePrefix..k)~=v then playerGui:SetAttribute(cachePrefix..k,v) end
         end
+        local saved=readUI()
+        assert(validProfile(saved) and pack(saved)==pack(prefs))
+    end)
+    if not ok then
+        showSave("Error al guardar. Copia el código.",rgb(255,154,163))
+    elseif manual then
+        showSave("Configuración guardada en esta partida",mint)
+    else
+        showSave("Autoguardado en esta partida")
     end
 end
+showSave("Autoguardado en esta partida")
 local function savePosition()
     if drag and (posX~=drag.x or posY~=drag.y) then saveUI() end
 end
@@ -762,6 +954,7 @@ end)
 local function open(name)
     drag,slide=nil,nil
     if name~="numeric" and entry:IsFocused() then entry:ReleaseFocus() end
+    if name~="profile" and codeBox:IsFocused() then codeBox:ReleaseFocus() end
     visual.page=name
     for id,v in pairs(pages) do v.Visible=(id==name) end
     local v=pages[name]
@@ -822,9 +1015,7 @@ local function visualize(on)
         local bright=.43+.42*math.sin(n*.46)^2
         b.BackgroundColor3=(on and rgb(12,117,127) or rgb(92,42,186)):Lerp(on and mint or lilac,bright)
     end
-    status.Text=on and "ON" or "OFF"
-    status.TextColor3=on and mint or muted
-    switchMini(on,mint)
+    switchMini(on)
     drawWave()
     -- enlace con el motor: la interfaz manda, el motor envía
     if on then
@@ -948,36 +1139,57 @@ reset.Activated:Connect(function()
     defaults()
     saveUI()
 end)
--- No se escriben los valores por defecto durante el arranque.
-do
-    local restored = pcall(function()
-        local p={}
-        for _,k in ipairs({"height","rhythm","letter","scale","motion","locked","x","y"}) do
-            p[k]=playerGui:GetAttribute(cachePrefix..k)
-        end
-        local function valid(n,a,b)
-            return type(n)=="number" and n>=a and n<=b
-        end
-        if valid(p.height,0,10) and valid(p.rhythm,.01,1) and valid(p.scale,.75,1.25)
-            and valid(p.x,0,1) and valid(p.y,0,1) and type(p.motion)=="boolean"
-            and type(p.locked)=="boolean" and type(p.letter)=="string" and keyButtons[p.letter] then
-            visual.power,visual.delay,visual.key=p.height,p.rhythm,Enum.KeyCode[p.letter]
-            visual.zoom,visual.motion,visual.locked=p.scale,p.motion,p.locked
-            posX,posY=p.x,p.y
-            pushValues()
-            visualize(false)
-            paintLock()
-            showPrefs()
-            setMini(false)
-        else
-            defaults()
+-- Perfil del panel. Editar el aspecto o el título no cambia el identificador de guardado.
+local function applyProfile(p)
+    visual.power,visual.delay,visual.key=p.height,p.rhythm,Enum.KeyCode[p.letter]
+    visual.zoom,visual.motion,visual.locked=p.scale,p.motion,p.locked
+    posX,posY=p.x,p.y
+    pushValues()
+    paintLock()
+    showPrefs()
+    layout()
+    drawWave()
+end
+saveButton.Activated:Connect(function() saveUI(true) end)
+profileButton.Activated:Connect(function()
+    codeBox.Text=pack(currentProfile())
+    feedback.Text="Toca el texto para seleccionarlo."
+    feedback.TextColor3=lilac
+    open("profile")
+end)
+codeBox.Focused:Connect(function()
+    task.defer(function()
+        if codeBox:IsFocused() then
+            codeBox.CursorPosition=#codeBox.Text+1
+            codeBox.SelectionStart=1
         end
     end)
-    if not restored then pcall(defaults) end
+end)
+backProfile.Activated:Connect(function() open("settings") end)
+importButton.Activated:Connect(function()
+    local p=decode(codeBox.Text)
+    if not p then
+        feedback.Text="Código no válido. Revisa el texto."
+        feedback.TextColor3=rgb(255,154,163)
+        return
+    end
+    applyProfile(p)
+    open("settings")
+    saveUI(true)
+end)
+do
+    local ok,p=pcall(readUI)
+    if ok and validProfile(p) then
+        applyProfile(p)
+        visualize(false)
+        setMini(false)
+    else
+        defaults()
+    end
 end
 
--- Vigila el motor con las piezas que ya existen: la cápsula pasa a "NO RM" si el remote
--- no aparece o si un envío falla, y vuelve a ON al recuperarse. No crea nada nuevo.
+-- Vigila el motor con las piezas que ya existen: el botón de la cápsula pasa a "NO RM"
+-- si el remote no aparece o si un envío falla, y vuelve a su texto al recuperarse.
 task.spawn(function()
     local last
     while gui.Parent do
@@ -987,52 +1199,22 @@ task.spawn(function()
             last = err
             if err then
                 status.Text = "NO RM"
-                status.TextColor3 = rgb(255,132,132)
+                status.TextColor3 = rgb(255,154,163)
             elseif visual.enabled then
-                status.Text = "ON"
-                status.TextColor3 = mint
+                status.Text = "DISABLE"
+                status.TextColor3 = rgb(11,39,42)
             else
-                status.Text = "OFF"
-                status.TextColor3 = muted
+                status.Text = "ENABLE"
+                status.TextColor3 = white
             end
         end
         task.wait(0.25)
     end
 end)
 
--- FPS de los fotogramas renderizados y latencia de ida y vuelta en milisegundos.
--- Si no se conoce la latencia se conserva el guion, sin fingir una lectura.
-local function readLatency()
-    local ok,seconds=pcall(function() return player:GetNetworkPing() end)
-    if ok and type(seconds)=="number" and seconds>=0 and seconds<math.huge then
-        return math.round(seconds*1000)
-    end
-end
-local function updatePing()
-    local ms=readLatency()
-    ping.TextSize=ms and ms>=1000 and 11 or 13
-    ping.Text=ms and (ms>9999 and "9999+ ms" or tostring(ms).." ms") or "-- ms"
-end
-local elapsed,frames,waveTime=0,0,0
-local function resetCounters()
-    elapsed,frames=0,0
-    fps.Text="-- FPS"
-    updatePing()
-end
-connect(Input.WindowFocused,resetCounters)
-resetCounters()
+-- La animación es independiente del medidor, incluso si se desactiva en Ajustes.
+local waveTime=0
 connect(Run.RenderStepped,function(dt)
-    if not (dt>0 and dt<math.huge) then return end
-    if dt>2 then resetCounters() return end
-    frames+=1
-    elapsed+=dt
-    if elapsed>=.5 then
-        local measured=math.round(frames/elapsed)
-        fps.TextSize=measured>999 and 11 or 13
-        fps.Text=tostring(measured).." FPS"
-        updatePing()
-        elapsed,frames=0,0
-    end
     if not visual.motion or visual.compact or visual.page~="main" then return end
     waveTime+=dt
     if waveTime>=1/30 then
