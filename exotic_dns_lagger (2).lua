@@ -1,6 +1,7 @@
 -- EXØTIC • DNS LAGGER  /  interfaz local
 -- Roblox Studio · StarterPlayer > StarterPlayerScripts > LocalScript
--- Power y Delay modulan la onda y, a la vez, el paquete real que se manda al servidor.
+-- Power y Delay cambian la onda visual y, a la vez, el paquete que se manda al servidor.
+-- Los ajustes se conservan al volver a abrir el panel durante la misma partida.
 -- Arrastra el encabezado. El candado fija la posición y la flecha pliega el panel.
 -- Toca una cifra para editarla. F alterna la visualización hasta que elijas otra tecla.
 
@@ -8,12 +9,14 @@ local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
 local Run = game:GetService("RunService")
 local Tweens = game:GetService("TweenService")
-
 local player = Players.LocalPlayer
-local playerGui = player:WaitForChild("PlayerGui")
-local guiName = "ExoticDNSVisual"
-local previous = playerGui:FindFirstChild(guiName)
-if previous and previous:IsA("ScreenGui") then previous:Destroy() end
+local playerGui=player:WaitForChild("PlayerGui")
+local guiName="ExoticVisualSolo"
+local cachePrefix="ExoticVisualSolo1_"
+local previous=playerGui:FindFirstChild(guiName)
+if previous and previous:IsA("ScreenGui") and previous:GetAttribute("VisualSolo")==true then
+    previous:Destroy()
+end
 
 local rgb, pt, xy = Color3.fromRGB, UDim2.fromOffset, Vector2.new
 local white = rgb(255,255,255)
@@ -350,8 +353,9 @@ local function new(kind, parent, props)
     obj.Parent=parent
     return obj
 end
-local gui = new("ScreenGui",playerGui,{Name=guiName, DisplayOrder=18, ResetOnSpawn=false,
+local gui=new("ScreenGui",playerGui,{Name=guiName, DisplayOrder=18, ResetOnSpawn=false,
     ZIndexBehavior=Enum.ZIndexBehavior.Sibling, ScreenInsets=Enum.ScreenInsets.CoreUISafeInsets})
+gui:SetAttribute("VisualSolo",true)
 local function cleanup()
     Engine.stop()
     for _,link in ipairs(live) do link:Disconnect() end
@@ -633,7 +637,7 @@ local switchMini=toggle(miniButton,4,12.5)
 local unfold=button(pill,"Expand",164,7,40,44)
 arrow(unfold,19,22,false)
 
--- Páginas secundarias. Las opciones se guardan en memoria durante esta sesión.
+-- Páginas secundarias. Los ajustes se conservan en PlayerGui durante la partida.
 local function heading(p,str)
     return label(p,"Title",str,2,0,320,26,17,ink,left)
 end
@@ -707,6 +711,19 @@ local applyValue=action(numeric,"ApplyValue","Listo",171,157,161,true)
 -- Mantiene el panel dentro del área utilizable al girar el móvil o cambiar la escala.
 local posX,posY=1,0
 local drag,slide=nil,nil
+
+local function saveUI()
+    local prefs={height=visual.power,rhythm=visual.delay,letter=visual.key.Name,
+        scale=visual.zoom,motion=visual.motion,locked=visual.locked,x=posX,y=posY}
+    for k,v in pairs(prefs) do
+        if playerGui:GetAttribute(cachePrefix..k)~=v then
+            playerGui:SetAttribute(cachePrefix..k,v)
+        end
+    end
+end
+local function savePosition()
+    if drag and (posX~=drag.x or posY~=drag.y) then saveUI() end
+end
 local function layout()
     local vp=viewport.AbsoluteSize
     if vp.X<1 or vp.Y<1 then return end
@@ -737,6 +754,7 @@ end
 grab.InputBegan:Connect(grabHeader)
 smallGrab.InputBegan:Connect(grabHeader)
 viewport:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+    savePosition()
     drag,slide=nil,nil
     layout()
 end)
@@ -818,6 +836,7 @@ local function visualize(on)
 end
 local function choose(k)
     visual.key=k
+    saveUI()
     showPrefs()
     open("main")
 end
@@ -875,9 +894,9 @@ connect(Input.InputChanged,function(i)
 end)
 connect(Input.InputEnded,function(i)
     if slide==i or (slide and slide.UserInputType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseButton1) then slide=nil end
-    if drag and (drag.input==i or (drag.input.UserInputType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseButton1)) then drag=nil end
+    if drag and (drag.input==i or (drag.input.UserInputType==Enum.UserInputType.MouseButton1 and i.UserInputType==Enum.UserInputType.MouseButton1)) then savePosition() drag=nil end
 end)
-connect(Input.WindowFocusReleased,function() drag,slide=nil,nil end)
+connect(Input.WindowFocusReleased,function() savePosition() drag,slide=nil,nil end)
 connect(Input.InputBegan,function(i,processed)
     if processed or Input:GetFocusedTextBox() or i.UserInputType~=Enum.UserInputType.Keyboard then return end
     if i.KeyCode==Enum.KeyCode.Escape and visual.page~="main" then open("main")
@@ -886,7 +905,7 @@ connect(Input.InputBegan,function(i,processed)
 end)
 
 for _,b in ipairs({activate,miniButton}) do b.Activated:Connect(function() visualize(not visual.enabled) end) end
-lock.Activated:Connect(function() drag=nil visual.locked=not visual.locked paintLock() end)
+lock.Activated:Connect(function() drag=nil visual.locked=not visual.locked paintLock() saveUI() end)
 fold.Activated:Connect(function() setMini(true) end)
 unfold.Activated:Connect(function() setMini(false) end)
 adjust.Activated:Connect(function() open(visual.page=="settings" and "main" or "settings") end)
@@ -899,6 +918,7 @@ applyValue.Activated:Connect(function()
     commitText()
     visual[edit]=draft
     pushValues()
+    saveUI()
     showPrefs()
     drawWave()
     open("main")
@@ -906,12 +926,13 @@ end)
 for _,b in ipairs({cancelKeys,cancelValue,done}) do b.Activated:Connect(function() open("main") end) end
 local function zoomBy(n)
     visual.zoom=math.clamp(visual.zoom+n,.75,1.25)
+    saveUI()
     showPrefs()
     layout()
 end
 smaller.Activated:Connect(function() zoomBy(-.05) end)
 bigger.Activated:Connect(function() zoomBy(.05) end)
-motion.Activated:Connect(function() visual.motion=not visual.motion showPrefs() end)
+motion.Activated:Connect(function() visual.motion=not visual.motion showPrefs() saveUI() end)
 local function defaults()
     posX,posY=1,0
     visual.power,visual.delay,visual.key=4.2,.151,Enum.KeyCode.F
@@ -922,11 +943,41 @@ local function defaults()
     showPrefs()
     setMini(false)
 end
-reset.Activated:Connect(defaults)
-pcall(defaults)
 
--- Vigila el motor usando las piezas que ya existen: la cápsula pasa a "NO RM" si el
--- remote no aparece o si los envíos fallan. Vuelve a ON al recuperarse.
+reset.Activated:Connect(function()
+    defaults()
+    saveUI()
+end)
+-- No se escriben los valores por defecto durante el arranque.
+do
+    local restored = pcall(function()
+        local p={}
+        for _,k in ipairs({"height","rhythm","letter","scale","motion","locked","x","y"}) do
+            p[k]=playerGui:GetAttribute(cachePrefix..k)
+        end
+        local function valid(n,a,b)
+            return type(n)=="number" and n>=a and n<=b
+        end
+        if valid(p.height,0,10) and valid(p.rhythm,.01,1) and valid(p.scale,.75,1.25)
+            and valid(p.x,0,1) and valid(p.y,0,1) and type(p.motion)=="boolean"
+            and type(p.locked)=="boolean" and type(p.letter)=="string" and keyButtons[p.letter] then
+            visual.power,visual.delay,visual.key=p.height,p.rhythm,Enum.KeyCode[p.letter]
+            visual.zoom,visual.motion,visual.locked=p.scale,p.motion,p.locked
+            posX,posY=p.x,p.y
+            pushValues()
+            visualize(false)
+            paintLock()
+            showPrefs()
+            setMini(false)
+        else
+            defaults()
+        end
+    end)
+    if not restored then pcall(defaults) end
+end
+
+-- Vigila el motor con las piezas que ya existen: la cápsula pasa a "NO RM" si el remote
+-- no aparece o si un envío falla, y vuelve a ON al recuperarse. No crea nada nuevo.
 task.spawn(function()
     local last
     while gui.Parent do
@@ -949,17 +1000,38 @@ task.spawn(function()
     end
 end)
 
+-- FPS de los fotogramas renderizados y latencia de ida y vuelta en milisegundos.
+-- Si no se conoce la latencia se conserva el guion, sin fingir una lectura.
+local function readLatency()
+    local ok,seconds=pcall(function() return player:GetNetworkPing() end)
+    if ok and type(seconds)=="number" and seconds>=0 and seconds<math.huge then
+        return math.round(seconds*1000)
+    end
+end
+local function updatePing()
+    local ms=readLatency()
+    ping.TextSize=ms and ms>=1000 and 11 or 13
+    ping.Text=ms and (ms>9999 and "9999+ ms" or tostring(ms).." ms") or "-- ms"
+end
 local elapsed,frames,waveTime=0,0,0
+local function resetCounters()
+    elapsed,frames=0,0
+    fps.Text="-- FPS"
+    updatePing()
+end
+connect(Input.WindowFocused,resetCounters)
+resetCounters()
 connect(Run.RenderStepped,function(dt)
+    if not (dt>0 and dt<math.huge) then return end
+    if dt>2 then resetCounters() return end
     frames+=1
     elapsed+=dt
-    if elapsed>=.65 then
-        if not visual.compact then
-            fps.Text=string.format("%d FPS",math.round(frames/elapsed))
-            local ok,n=pcall(function() return player:GetNetworkPing() end)
-            ping.Text=ok and type(n)=="number" and n>0 and string.format("%d ms",math.round(n*1000)) or "-- ms"
-        end
-        frames,elapsed=0,0
+    if elapsed>=.5 then
+        local measured=math.round(frames/elapsed)
+        fps.TextSize=measured>999 and 11 or 13
+        fps.Text=tostring(measured).." FPS"
+        updatePing()
+        elapsed,frames=0,0
     end
     if not visual.motion or visual.compact or visual.page~="main" then return end
     waveTime+=dt
